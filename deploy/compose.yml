@@ -1,0 +1,70 @@
+# EnvShare production. Copy it to ~/apps/envshare/production/ on the server; see deploy/README.md.
+# ENVSHARE_IMAGE is written to .release.env by the release script. ENVSHARE_PORT and SRH_TOKEN come from .env.
+name: envshare-production
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "300 1"]
+    volumes:
+      - ./data:/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 256m
+    logging: &logging
+      driver: json-file
+      options: { max-size: 10m, max-file: "5" }
+
+  # Upstash-compatible REST API in front of Redis. The app's @upstash/redis client speaks only HTTP.
+  srh:
+    image: hiett/serverless-redis-http:0.0.10
+    restart: unless-stopped
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ${SRH_TOKEN:?set SRH_TOKEN in .env}
+      SRH_CONNECTION_STRING: redis://redis:6379
+    depends_on:
+      redis: { condition: service_healthy }
+    networks: [internal]
+    mem_limit: 256m
+    logging: *logging
+
+  app:
+    image: ${ENVSHARE_IMAGE:?deploy with the workflow, which sets this}
+    restart: unless-stopped
+    init: true
+    environment:
+      UPSTASH_REDIS_REST_URL: http://srh:80
+      UPSTASH_REDIS_REST_TOKEN: ${SRH_TOKEN}
+      BASE_URL: ${BASE_URL:-https://envshare.teamdevapps.com}
+    depends_on:
+      srh: { condition: service_started }
+    ports:
+      - "127.0.0.1:${ENVSHARE_PORT:?set ENVSHARE_PORT in .env}:8080"
+    # internal reaches srh; egress lets the home page fetch the GitHub star count.
+    networks: [internal, egress]
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1001,gid=1001
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 512m
+    stop_grace_period: 20s
+    logging: *logging
+
+networks:
+  internal:
+    internal: true
+  egress: {}

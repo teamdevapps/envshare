@@ -4,23 +4,26 @@ const redis = Redis.fromEnv();
 export const revalidate = 60;
 
 export const Stats = asyncComponent(async () => {
+  // Neither the counters nor the star count may take the home page down.
   const [reads, writes] = await redis
     .pipeline()
     .get("envshare:metrics:reads")
     .get("envshare:metrics:writes")
-    .exec<[number, number]>();
-  const stars = await fetch("https://api.github.com/repos/chronark/envshare")
+    .exec<[number, number]>()
+    .catch(() => [0, 0] as [number, number]);
+  const stars = await fetch("https://api.github.com/repos/chronark/envshare", { signal: AbortSignal.timeout(3000) })
     .then((res) => res.json())
-    .then((json) => json.stargazers_count as number);
+    .then((json) => json.stargazers_count as number | undefined)
+    .catch(() => undefined);
 
   const stats = [
     {
       label: "Documents Encrypted",
-      value: writes,
+      value: writes ?? 0,
     },
     {
       label: "Documents Decrypted",
-      value: reads,
+      value: reads ?? 0,
     },
   ] satisfies { label: string; value: number }[];
 
