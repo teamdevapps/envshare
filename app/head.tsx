@@ -3,7 +3,8 @@ export default function Head({ title, subtitle }: { title: string; subtitle: str
   title ??= "Share Environment Variables Securely";
   subtitle ??= "EnvShare";
 
-  const baseUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000";
+  const baseUrl =
+    process.env.BASE_URL ?? (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000");
 
   const url = new URL("/api/v1/og", baseUrl);
   url.searchParams.set("title", title);

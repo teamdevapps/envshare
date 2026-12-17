@@ -1,0 +1,97 @@
+# Deploys production on a push to main. There is no testing or staging environment; develop deploys nothing.
+#
+# Uses the GitHub environment "production", which must be limited to main and have required reviewers.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time. A release that has started is never cut off.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  IMAGE: hermben/envshare
+  BASE_URL: https://envshare.teamdevapps.com
+
+jobs:
+  # A manual run can be started from any branch, so the branch is checked here too.
+  target:
+    name: Check the branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          REF: ${{ github.ref }}
+        run: |
+          [ "$REF" = refs/heads/main ] || { echo "::error::Only main can be deployed, not $REF"; exit 1; }
+
+  deploy:
+    name: Deploy to production
+    needs: target
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check that the environment is set up
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          missing=
+          for name in DOCKERHUB_USERNAME DOCKERHUB_TOKEN DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          [ -z "$missing" ] || { echo "::error::Add these secrets to the production environment on GitHub:$missing. See deploy/README.md."; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build, try and push the image
+        id: image
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:production-${GITHUB_SHA::7}-$(date -u +%Y%m%dT%H%M%SZ)"
+          docker buildx build --load --build-arg "BASE_URL=$BASE_URL" -t "$tag" -t "$IMAGE:production" .
+          deploy/smoke.sh "$tag"
+          docker push -q "$tag"
+          docker push -q "$IMAGE:production"
+          digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag")
+          digest=$(grep -m1 "^$IMAGE@sha256:" <<< "$digests")
+          echo "ref=$digest" >> "$GITHUB_OUTPUT"
+          echo "Pushed $tag as $digest"
+
+      - name: Release on the server
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          # The server downloads the image with its own Docker Hub login. This workflow's token never goes there.
+          ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=60 -o ServerAliveInterval=15 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" "$DEPLOY_USER@$DEPLOY_HOST" \
+            "bash -s -- apps/envshare/production '$IMAGE_REF'" < deploy/release.sh

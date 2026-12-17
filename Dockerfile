@@ -10,6 +10,9 @@ COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY . .
+# Pages pre-rendered at build time (og:image URLs) read this, so it is set here as well as at runtime.
+ARG BASE_URL=https://envshare.teamdevapps.com
+ENV BASE_URL=$BASE_URL
 RUN pnpm build
 
 FROM base AS runner
